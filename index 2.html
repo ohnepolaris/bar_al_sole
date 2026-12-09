@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Bar al sole · San Zeno, Verona</title>
+<meta name="claude:search" content="Mappa 3D mobile che mostra quali bar del quartiere San Zeno a Verona sono al sole o in ombra, in base a data e ora. Cursore dell'ora, ombre degli edifici, elenco dei bar al sole. Simile a una mappa solare dei dehors.">
+
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+<script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/suncalc/1.9.0/suncalc.min.js"></script>
+<style>
+  :root{--sun:#f2a900;--shade:#5b6b8c;--night:#2b2f3a;--ink:#23262d;--paper:#fbfaf7;--line:#e4e0d6}
+  *{box-sizing:border-box}
+  html,body{height:100%;margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;color:var(--ink)}
+  #map{position:fixed;inset:0}
+  #panel{position:fixed;left:0;right:0;bottom:0;max-height:48vh;overflow:auto;background:var(--paper);
+    border-radius:18px 18px 0 0;box-shadow:0 -4px 24px rgba(0,0,0,.18);padding:14px 16px calc(14px + env(safe-area-inset-bottom));z-index:5}
+  @media(min-width:760px){#panel{left:16px;bottom:16px;right:auto;width:380px;max-height:calc(100vh - 32px);border-radius:16px}}
+  h1{font-size:1.05rem;margin:0 0 10px;font-weight:700}
+  .row{display:flex;gap:8px;align-items:center;margin-bottom:10px}
+  input[type=date]{flex:1;font:inherit;padding:8px;border:1px solid var(--line);border-radius:8px;background:#fff}
+  button{font:inherit;padding:8px 12px;border:0;border-radius:8px;background:var(--ink);color:#fff;cursor:pointer}
+  button:focus-visible,input:focus-visible{outline:3px solid var(--sun);outline-offset:2px}
+  #time{width:100%;accent-color:var(--sun)}
+  .tl{display:flex;justify-content:space-between;font-size:.9rem;margin-bottom:4px}
+  #clock{font-weight:700;font-size:1.3rem}
+  #sunline{font-size:.82rem;color:#666;margin:6px 0 10px}
+  #summary{font-weight:600;margin-bottom:6px}
+  ul{list-style:none;margin:0;padding:0}
+  li{display:flex;align-items:center;gap:10px;padding:9px 4px;border-top:1px solid var(--line);cursor:pointer}
+  .dot{width:14px;height:14px;border-radius:50%;flex:none}
+  .sun{background:var(--sun)}.shade{background:var(--shade)}.night{background:var(--night)}
+  .nm{flex:1}.st{font-size:.8rem;color:#666}
+  #status{font-size:.85rem;color:#a33;margin:6px 0}
+  .maplibregl-popup-content{font:inherit;padding:10px 12px}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="panel">
+  <h1>Bar al sole · San Zeno, Verona</h1>
+  <div class="row">
+    <input type="date" id="date" aria-label="Data">
+    <button id="now">Adesso</button>
+  </div>
+  <div class="tl"><span>Ora</span><span id="clock">--:--</span></div>
+  <input type="range" id="time" min="0" max="1435" step="5" aria-label="Ora del giorno">
+  <div id="sunline"></div>
+  <div id="status">Carico mappa e dati…</div>
+  <div id="summary"></div>
+  <ul id="list"></ul>
+</div>
+
+<script>
+const TZ = 'Europe/Rome';
+const CENTER = [10.9727, 45.4343];            // Basilica di San Zeno
+const BBOX = {s:45.4300, w:10.9650, n:45.4400, e:10.9800}; // area bar
+const PAD = 0.002;                            // area edifici, un po' più larga
+const LAT0 = 45.435, MX = 111320*Math.cos(LAT0*Math.PI/180), MY = 110540;
+const toXY = (lon,lat)=>[(lon-CENTER[0])*MX,(lat-CENTER[1])*MY];
+const toLL = (x,y)=>[x/MX+CENTER[0], y/MY+CENTER[1]];
+const MAX_SHADOW = 150; // m
+
+// ---------- tempo (Europa/Roma) ----------
+function romeParts(d){
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA',{timeZone:TZ,hourCycle:'h23',
+    year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}).formatToParts(d).map(x=>[x.type,x.value]));
+  return {y:+p.year,m:+p.month,d:+p.day,min:+p.hour*60+ +p.minute};
+}
+function romeToDate(y,m,d,min){
+  const guess = new Date(Date.UTC(y,m-1,d,0,min));
+  const p = romeParts(guess);
+  const asUTC = Date.UTC(p.y,p.m-1,p.d,0,p.min);
+  return new Date(guess.getTime() - (asUTC - guess.getTime()));
+}
+const fmt = d => d.toLocaleTimeString('it-IT',{timeZone:TZ,hour:'2-digit',minute:'2-digit'});
+const hhmm = m => String(Math.floor(m/60)).padStart(2,'0')+':'+String(m%60).padStart(2,'0');
+
+// ---------- dati ----------
+let bars = [], buildings = [];
+const $ = id => document.getElementById(id);
+
+async function overpass(q){
+  const urls = ['https://overpass-api.de/api/interpreter','https://overpass.private.coffee/api/interpreter','https://overpass.kumi.systems/api/interpreter'];
+  let err;
+  for(let round=0; round<2; round++){
+    for(const u of urls){
+      try{
+        const ctl=new AbortController(); const to=setTimeout(()=>ctl.abort(),45000);
+        const r = await fetch(u,{method:'POST',signal:ctl.signal,
+          headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'data='+encodeURIComponent(q)});
+        clearTimeout(to);
+        if(!r.ok) throw new Error('HTTP '+r.status);
+        return await r.json();
+      }catch(e){err=e; console.warn(u,e)}
+    }
+    await new Promise(r=>setTimeout(r,3000));
+  }
+  throw err;
+}
+function heightOf(t){
+  if(t.height){const h=parseFloat(String(t.height).replace(',','.')); if(h>0) return {h,est:false};}
+  if(t['building:levels']){const l=parseFloat(t['building:levels']); if(l>0) return {h:l*3,est:false};}
+  return {h:9,est:true}; // stima: ~3 piani
+}
+async function loadData(){
+  const cacheKey = 'sanzeno-v1';
+  try{const c = JSON.parse(localStorage.getItem(cacheKey)||'null'); if(c && Date.now()-c.t<7*864e5){bars=c.bars;buildings=c.buildings;return;}}catch(e){}
+  const bb = `${BBOX.s},${BBOX.w},${BBOX.n},${BBOX.e}`;
+  const bb2 = `${BBOX.s-PAD},${BBOX.w-PAD},${BBOX.n+PAD},${BBOX.e+PAD}`;
+  $('status').textContent='Scarico i bar…';
+  const b = await overpass(`[out:json][timeout:60];(node["amenity"~"^(bar|cafe|pub)$"](${bb});way["amenity"~"^(bar|cafe|pub)$"](${bb}););out center tags;`);
+  $('status').textContent='Scarico gli edifici…';
+  const h = await overpass(`[out:json][timeout:60];way["building"](${bb2});out geom tags;`);
+  bars = b.elements.map(e=>{
+    const lon=e.lon??e.center?.lon, lat=e.lat??e.center?.lat;
+    if(lon==null||!e.tags?.name) return null;
+    const [x,y]=toXY(lon,lat);
+    return {name:e.tags.name,lon,lat,x,y,type:e.tags.amenity,outdoor:e.tags.outdoor_seating==='yes'};
+  }).filter(Boolean);
+  buildings = h.elements.filter(e=>e.geometry&&e.geometry.length>3).map(e=>{
+    const ring=e.geometry.map(g=>toXY(g.lon,g.lat));
+    const xs=ring.map(p=>p[0]), ys=ring.map(p=>p[1]);
+    const {h,est}=heightOf(e.tags||{});
+    return {ring,h,est,x0:Math.min(...xs),x1:Math.max(...xs),y0:Math.min(...ys),y1:Math.max(...ys)};
+  });
+  try{localStorage.setItem(cacheKey,JSON.stringify({t:Date.now(),bars,buildings}))}catch(e){}
+}
+
+// ---------- geometria ----------
+function pip(x,y,ring){
+  let inside=false;
+  for(let i=0,j=ring.length-1;i<ring.length;j=i++){
+    const [xi,yi]=ring[i],[xj,yj]=ring[j];
+    if((yi>y)!==(yj>y) && x<(xj-xi)*(y-yi)/(yj-yi)+xi) inside=!inside;
+  }
+  return inside;
+}
+function hull(pts){
+  pts=pts.slice().sort((a,b)=>a[0]-b[0]||a[1]-b[1]);
+  const cr=(o,a,b)=>(a[0]-o[0])*(b[1]-o[1])-(a[1]-o[1])*(b[0]-o[0]);
+  const lo=[];for(const p of pts){while(lo.length>=2&&cr(lo[lo.length-2],lo[lo.length-1],p)<=0)lo.pop();lo.push(p)}
+  const up=[];for(let i=pts.length-1;i>=0;i--){const p=pts[i];while(up.length>=2&&cr(up[up.length-2],up[up.length-1],p)<=0)up.pop();up.push(p)}
+  up.pop();lo.pop();return lo.concat(up);
+}
+function isSunny(bar,az,alt){
+  const brg = az+Math.PI;                       // SunCalc: azimut da Sud verso Ovest
+  const dx=Math.sin(brg), dy=Math.cos(brg), t=Math.tan(alt);
+  const own = buildings.find(b=>bar.x>=b.x0&&bar.x<=b.x1&&bar.y>=b.y0&&bar.y<=b.y1&&pip(bar.x,bar.y,b.ring));
+  for(let d=1.5; d<=MAX_SHADOW; d+=1.5){
+    const px=bar.x+dx*d, py=bar.y+dy*d, need=d*t;
+    for(const b of buildings){
+      if(b===own||b.h<=need) continue;
+      if(px<b.x0||px>b.x1||py<b.y0||py>b.y1) continue;
+      if(pip(px,py,b.ring)) return false;
+    }
+  }
+  return true;
+}
+
+// ---------- mappa ----------
+const map = new maplibregl.Map({
+  container:'map', style:'https://tiles.openfreemap.org/styles/liberty',
+  center:CENTER, zoom:16.4, pitch:55, bearing:-20, maxPitch:70
+});
+map.addControl(new maplibregl.NavigationControl({visualizePitch:true}),'top-right');
+const empty = {type:'FeatureCollection',features:[]};
+
+map.on('load', async ()=>{
+  map.getStyle().layers.forEach(l=>{ if(l.type==='fill-extrusion') map.setLayoutProperty(l.id,'visibility','none'); });
+  map.addSource('shadows',{type:'geojson',data:empty});
+  map.addSource('bld',{type:'geojson',data:empty});
+  map.addSource('bars',{type:'geojson',data:empty});
+  map.addLayer({id:'shadows',type:'fill',source:'shadows',paint:{'fill-color':'#1d2a4a','fill-opacity':0.28}});
+  map.addLayer({id:'bld',type:'fill-extrusion',source:'bld',paint:{
+    'fill-extrusion-color':['case',['get','est'],'#d9d3c7','#cfc6b4'],'fill-extrusion-height':['get','h'],'fill-extrusion-opacity':0.92}});
+  map.addLayer({id:'bars',type:'circle',source:'bars',paint:{
+    'circle-radius':['interpolate',['linear'],['zoom'],14,6,18,13],
+    'circle-color':['match',['get','st'],'sun','#f2a900','shade','#5b6b8c','#2b2f3a'],
+    'circle-stroke-width':2.5,'circle-stroke-color':'#fff','circle-pitch-alignment':'map'}});
+  map.addLayer({id:'bars-label',type:'symbol',source:'bars',minzoom:16.5,layout:{
+    'text-field':['get','name'],'text-font':['Noto Sans Regular'],'text-size':12,'text-offset':[0,1.4],'text-anchor':'top','text-optional':true},
+    paint:{'text-color':'#23262d','text-halo-color':'#fff','text-halo-width':1.6}});
+  map.on('click','bars',e=>{
+    const f=e.features[0].properties, div=document.createElement('div');
+    const b=document.createElement('b'); b.textContent=f.name; div.append(b,document.createElement('br'),
+      document.createTextNode({sun:'Al sole',shade:'In ombra',night:'Sole sotto l’orizzonte'}[f.st]));
+    new maplibregl.Popup({offset:12}).setLngLat(e.lngLat).setDOMContent(div).addTo(map);
+  });
+  map.on('mouseenter','bars',()=>map.getCanvas().style.cursor='pointer');
+  map.on('mouseleave','bars',()=>map.getCanvas().style.cursor='');
+
+  try{
+    await loadData();
+    map.getSource('bld').setData({type:'FeatureCollection',features:buildings.map(b=>({
+      type:'Feature',properties:{h:b.h,est:b.est},geometry:{type:'Polygon',coordinates:[b.ring.map(p=>toLL(p[0],p[1]))]}}))});
+    $('status').textContent = bars.length ? '' : 'Nessun bar trovato in quest’area su OpenStreetMap.';
+    update();
+  }catch(e){
+    $('status').textContent = 'Impossibile scaricare i dati (Overpass: '+(e&&e.message||e)+'). Ricarica la pagina tra poco.';
+    console.error(e);
+  }
+});
+
+// ---------- aggiornamento ----------
+function update(){
+  const dv=$('date').value; if(!dv) return;
+  const [y,m,d]=dv.split('-').map(Number), min=+$('time').value;
+  $('clock').textContent=hhmm(min);
+  const date=romeToDate(y,m,d,min);
+  const pos=SunCalc.getPosition(date,CENTER[1],CENTER[0]);
+  const t=SunCalc.getTimes(date,CENTER[1],CENTER[0]);
+  $('sunline').textContent = `Alba ${fmt(t.sunrise)} · tramonto ${fmt(t.sunset)} · altezza sole ${Math.round(pos.altitude*180/Math.PI)}°`;
+  if(!buildings.length) return;
+  const up = pos.altitude>0.02;
+
+  // ombre
+  const feats=[];
+  if(up){
+    const brg=pos.azimuth+Math.PI, dx=Math.sin(brg), dy=Math.cos(brg), t2=Math.tan(pos.altitude);
+    for(const b of buildings){
+      const len=Math.min(b.h/t2,MAX_SHADOW), sx=-dx*len, sy=-dy*len;
+      const pts=b.ring.concat(b.ring.map(p=>[p[0]+sx,p[1]+sy]));
+      const h=hull(pts); if(h.length<3) continue;
+      const ll=h.map(p=>toLL(p[0],p[1])); ll.push(ll[0]);
+      feats.push({type:'Feature',properties:{},geometry:{type:'Polygon',coordinates:[ll]}});
+    }
+  }
+  map.getSource('shadows').setData({type:'FeatureCollection',features:feats});
+
+  // bar
+  bars.forEach(b=>{ b.st = !up ? 'night' : (isSunny(b,pos.azimuth,pos.altitude)?'sun':'shade'); });
+  map.getSource('bars').setData({type:'FeatureCollection',features:bars.map(b=>({
+    type:'Feature',properties:{name:b.name,st:b.st},geometry:{type:'Point',coordinates:[b.lon,b.lat]}}))});
+
+  const ns=bars.filter(b=>b.st==='sun').length, nh=bars.filter(b=>b.st==='shade').length;
+  $('summary').textContent = !up ? 'Il sole è sotto l’orizzonte' : `${ns} al sole · ${nh} in ombra`;
+  const order={sun:0,shade:1,night:2}, label={sun:'al sole',shade:'in ombra',night:'buio'};
+  const ul=$('list'); ul.replaceChildren();
+  bars.slice().sort((a,b)=>order[a.st]-order[b.st]||a.name.localeCompare(b.name)).forEach(b=>{
+    const li=document.createElement('li');
+    li.innerHTML='<span class="dot"></span><span class="nm"></span><span class="st"></span>';
+    li.children[0].classList.add(b.st); li.children[1].textContent=b.name; li.children[2].textContent=label[b.st];
+    li.onclick=()=>map.flyTo({center:[b.lon,b.lat],zoom:18.2,pitch:60});
+    ul.appendChild(li);
+  });
+}
+
+function setNow(){
+  const p=romeParts(new Date());
+  $('date').value=`${p.y}-${String(p.m).padStart(2,'0')}-${String(p.d).padStart(2,'0')}`;
+  $('time').value=Math.round(p.min/5)*5;
+  update();
+}
+let raf; const sched=()=>{cancelAnimationFrame(raf);raf=requestAnimationFrame(update)};
+$('time').addEventListener('input',sched);
+$('date').addEventListener('change',update);
+$('now').addEventListener('click',setNow);
+(function init(){const p=romeParts(new Date());
+  $('date').value=`${p.y}-${String(p.m).padStart(2,'0')}-${String(p.d).padStart(2,'0')}`;
+  $('time').value=Math.round(p.min/5)*5; $('clock').textContent=hhmm(+$('time').value);})();
+</script>
+</body>
+</html>
